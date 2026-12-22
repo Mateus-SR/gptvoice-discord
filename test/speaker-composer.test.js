@@ -7,7 +7,7 @@ const source = fs.readFileSync(new URL("../src/browser/speaker-composer.js", imp
 const url = "https://chatgpt.com/c/abc";
 const message = 'hiroshi: Olá! "Teste" {literal}';
 
-function setup({ draft = "", page = url, muted = false, sendAvailable = true } = {}) {
+function setup({ draft = "", page = url, muted = false, muteLabel = "Unmute microphone", sendAvailable = true } = {}) {
   let clicks = 0;
   const visible = {
     disabled: false,
@@ -15,7 +15,7 @@ function setup({ draft = "", page = url, muted = false, sendAvailable = true } =
     getBoundingClientRect: () => ({ width: 100, height: 20 })
   };
   const button = { ...visible, click() { clicks++; composer.innerText = ""; } };
-  const mute = { ...visible, getAttribute: name => name === "aria-label" ? "Unmute microphone" : null };
+  const mute = { ...visible, getAttribute: name => name === "aria-label" ? muteLabel : null };
   const composer = {
     ...visible, tagName: "DIV", isContentEditable: true, innerText: draft,
     focus() { document.activeElement = this; },
@@ -59,4 +59,13 @@ test("does not send while muted, on a different thread, or with no send button",
   const noButton = setup({ draft: message, sendAvailable: false });
   assert.equal(noButton.run("send", url, message), "send-unavailable");
   assert.equal(muted.clicks() + different.clicks() + noButton.clicks(), 0);
+});
+
+
+test("rejects muted English and Portuguese Voice controls", () => {
+  for (const label of ["Turn on the microphone", "Ativar o microfone", "Reativar microfone", "Ligar microfone"]) {
+    const { run, clicks } = setup({ muted: true, muteLabel: label, draft: message });
+    assert.equal(run("send", url, message), "muted", label);
+    assert.equal(clicks(), 0);
+  }
 });

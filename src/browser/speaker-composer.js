@@ -10,9 +10,10 @@
   const composer = document.querySelector("#prompt-textarea");
   if (!visible(composer) || !(composer.isContentEditable || composer.tagName === "TEXTAREA")) return "missing-composer";
   const current = () => (composer.isContentEditable ? composer.innerText : composer.value).trim();
-  const labelOf = (el) => (el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
+  const labelsOf = (el) => [el.getAttribute("aria-label"), el.getAttribute("title"), el.textContent]
+    .map(value => String(value || "").replace(/\s+/g, " ").trim());
   const controls = [...document.querySelectorAll("button,[role=button]")].filter(visible);
-  const muted = controls.some(el => /^(turn on (microphone|mic)|unmute( microphone)?|ativar microfone)$/i.test(labelOf(el)));
+  const muted = controls.some(el => labelsOf(el).some(label => /^(?:(?:turn on (?:the )?(?:microphone|mic)|unmute(?: (?:the )?(?:microphone|mic))?)|(?:ativar|reativar|ligar|dessilenciar) (?:o )?microfone)$/i.test(label)));
   if (muted) return "muted";
 
   if (action === "prepare") {

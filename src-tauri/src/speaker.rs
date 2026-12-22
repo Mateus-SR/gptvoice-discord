@@ -27,6 +27,17 @@ struct Capture {
     identities: HashMap<u32, u64>,
     buffers: HashMap<u64, Buffer>,
     generation: Option<u64>,
+    stats: CaptureStats,
+}
+
+#[derive(Default)]
+struct CaptureStats {
+    ticks: usize,
+    speaking: usize,
+    decoded: usize,
+    mapped: usize,
+    voiced: usize,
+    queued: usize,
 }
 
 struct Buffer {
@@ -270,6 +281,7 @@ impl SpeakerRelay {
                     break;
                 }
                 if worker_target.generation() != Some(segment.generation) || segment.started.elapsed() > MAX_AGE {
+                    report(&worker_app, "Speaker utterance skipped: Voice state changed or transcription queue expired.");
                     continue;
                 }
                 let username = if let Some(name) = names.get(&segment.user) {
@@ -291,13 +303,18 @@ impl SpeakerRelay {
                 if worker_cancel.load(Ordering::Acquire) || worker_target.generation() != Some(segment.generation) {
                     continue;
                 }
+                info(&worker_app, &format!("Speaker: sending {:.1}s of speech to local Whisper.", segment.pcm.len() as f64 / SAMPLE_RATE as f64));
                 match whisper.transcribe(&segment.pcm).await {
                     Ok(text) if !text.is_empty() && !worker_cancel.load(Ordering::Acquire)
                         && segment.started.elapsed() <= MAX_AGE => {
-                        if let Err(error) = worker_target.submit(segment.generation, &labeled_message(&username, &text), &worker_cancel).await {
-                            report(&worker_app, &format!("Discord guild {guild}: {error}"));
+                        info(&worker_app, "Speaker: Whisper returned a transcription; sending labeled text to ChatGPT.");
+                        match worker_target.submit(segment.generation, &labeled_message(&username, &text), &worker_cancel).await {
+                            Ok(true) => info(&worker_app, "Speaker: message submitted to ChatGPT."),
+                            Ok(false) => report(&worker_app, "Speaker: message skipped because the Voice session changed."),
+                            Err(error) => report(&worker_app, &format!("Discord guild {guild}: {error}")),
                         }
                     }
+                    Ok(text) if text.is_empty() => info(&worker_app, "Speaker: Whisper returned no speech."),
                     Ok(_) => {}
                     Err(error) => report(&worker_app, &error),
                 }
@@ -307,7 +324,44 @@ impl SpeakerRelay {
     }
 
     pub fn activate(&self) {
-        self.enabled.store(true, Ordering::Release);
+        if self.enabled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        info(&self.app, "Speaker mode: local Whisper connection is ready.");
+        let capture = self.capture.clone();
+        let cancelled = self.cancelled.clone();
+        let target = self.target.clone();
+        let app = self.app.clone();
+        tauri::async_runtime::spawn(async move {
+            // Report even when the receive callback never fires. No audio, transcript,
+            // user names, IDs or thread URLs are included in these diagnostics.
+            let mut previous_reason = "";
+            loop {
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                let (_, reason) = target.capture_state();
+                if reason != previous_reason {
+                    info(&app, &format!("Speaker input: {reason}."));
+                    previous_reason = reason;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                let (stats, identities) = match capture.lock() {
+                    Ok(mut capture) => {
+                        let identities = capture.identities.len();
+                        (std::mem::take(&mut capture.stats), identities)
+                    }
+                    Err(_) => break,
+                };
+                info(&app, &format!(
+                    "Speaker receive (5s): ticks={}, speaking frames={}, decoded={}, mapped={}, voiced={}, known speakers={}, queued={}.",
+                    stats.ticks, stats.speaking, stats.decoded, stats.mapped, stats.voiced, identities, stats.queued
+                ));
+            }
+        });
     }
 
     pub fn cancellation(&self) -> Arc<AtomicBool> {
@@ -317,6 +371,11 @@ impl SpeakerRelay {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
+}
+
+fn info(app: &AppHandle, message: &str) {
+    log::info!("{message}");
+    let _ = app.emit("runtime-log", message.to_owned());
 }
 
 fn report(app: &AppHandle, message: &str) {
@@ -340,6 +399,19 @@ impl songbird::EventHandler for SpeakerRelay {
             EventContext::ClientDisconnect(client) => capture.remove_speaker(client.user_id.0),
             EventContext::DriverDisconnect(_) => *capture = Capture::default(),
             EventContext::VoiceTick(tick) if self.enabled.load(Ordering::Acquire) => {
+                capture.stats.ticks += 1;
+                capture.stats.speaking += tick.speaking.len();
+                for (&ssrc, voice) in &tick.speaking {
+                    if let Some(samples) = voice.decoded_voice.as_deref() {
+                        capture.stats.decoded += 1;
+                        if capture.identities.contains_key(&ssrc) {
+                            capture.stats.mapped += 1;
+                            if is_voiced(samples) {
+                                capture.stats.voiced += 1;
+                            }
+                        }
+                    }
+                }
                 let segments = capture.tick(
                     self.target.generation(),
                     tick.speaking.iter().filter_map(|(&ssrc, voice)| {
@@ -349,6 +421,8 @@ impl songbird::EventHandler for SpeakerRelay {
                 for segment in segments {
                     if self.sender.try_send(segment).is_err() {
                         report(&self.app, "Speaker transcription queue is full; an utterance was skipped.");
+                    } else {
+                        capture.stats.queued += 1;
                     }
                 }
             }

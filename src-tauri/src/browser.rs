@@ -652,18 +652,25 @@ const VOICE_SETTINGS_VISIBLE_SCRIPT: &str = r#"(() => {
   return false;
 })()"#;
 
-#[derive(Default)]
 struct NamedInputGate {
     generation: u64,
     url: Option<String>,
+    reason: &'static str,
+}
+
+impl Default for NamedInputGate {
+    fn default() -> Self {
+        Self { generation: 0, url: None, reason: "Waiting for the dedicated browser" }
+    }
 }
 
 impl NamedInputGate {
-    fn set(&mut self, url: Option<String>) {
+    fn set(&mut self, url: Option<String>, reason: &'static str) {
         if self.url != url {
             self.generation = self.generation.wrapping_add(1);
             self.url = url;
         }
+        self.reason = reason;
     }
 }
 
@@ -679,14 +686,20 @@ impl NamedInput {
         self.gate.lock().ok().and_then(|gate| gate.url.as_ref().map(|_| gate.generation))
     }
 
-    pub async fn submit(&self, generation: u64, text: &str, cancelled: &AtomicBool) -> Result<(), String> {
+    pub fn capture_state(&self) -> (Option<u64>, &'static str) {
+        self.gate.lock().map(|gate| {
+            (gate.url.as_ref().map(|_| gate.generation), gate.reason)
+        }).unwrap_or((None, "Browser input state unavailable"))
+    }
+
+    pub async fn submit(&self, generation: u64, text: &str, cancelled: &AtomicBool) -> Result<bool, String> {
         if cancelled.load(Ordering::Acquire) || self.generation() != Some(generation) {
-            return Ok(());
+            return Ok(false);
         }
         let mut session = self.session.lock().await;
         session.refresh_status().await?;
         if cancelled.load(Ordering::Acquire) || self.generation() != Some(generation) {
-            return Ok(());
+            return Ok(false);
         }
         let url = session.status.url.clone().ok_or("ChatGPT URL is unavailable.")?;
         let cdp = session.cdp.clone().ok_or("ChatGPT browser is not connected.")?;
@@ -696,10 +709,10 @@ impl NamedInput {
         };
         let result = cdp.evaluate(&evaluate("prepare")).await?;
         if result.as_str() != Some("ready") {
-            return Err("Speaker message skipped: show the browser, keep integrated Voice active and leave the message box empty.".to_owned());
+            return Err(format!("Speaker message skipped ({}): show the browser, keep integrated Voice active and leave the message box empty.", result.as_str().unwrap_or("unknown composer state")));
         }
         if cancelled.load(Ordering::Acquire) || self.generation() != Some(generation) {
-            return Ok(());
+            return Ok(false);
         }
         cdp.call("Input.insertText", json!({"text": text})).await?;
         // A rendered send button may appear shortly after React processes the input.
@@ -715,7 +728,7 @@ impl NamedInput {
                     if cdp.evaluate(&evaluate("check")).await?.as_str() == Some("still-draft") {
                         return Err("Speaker message may not have been submitted; check the browser draft.".to_owned());
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
                 Some("send-unavailable") => sleep(Duration::from_millis(150)).await,
                 _ => break,
@@ -997,6 +1010,13 @@ impl BrowserSession {
                   const labelOf = (element) => `${element?.getAttribute('aria-label') || ''} ${element?.getAttribute('title') || ''} ${element?.textContent || ''}`.replace(/\s+/g, ' ').trim();
                   const controls = [...document.querySelectorAll('button,[role="button"]')];
                   const labels = controls.map(labelOf);
+                  // Read each accessible label separately: concatenating identical title and
+                  // aria-label values can make exact "Mute"/"Unmute" matches fail.
+                  const micLabels = element => [element.getAttribute('aria-label'), element.getAttribute('title'), element.textContent]
+                    .map(value => String(value || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+                  const micMutedPattern = /^(?:(?:turn on (?:the )?(?:microphone|mic)|unmute(?: (?:the )?(?:microphone|mic))?)|(?:ativar|reativar|ligar|dessilenciar) (?:o )?microfone)$/i;
+                  const micLivePattern = /^(?:(?:turn off (?:the )?(?:microphone|mic)|mute(?: (?:the )?(?:microphone|mic))?)|(?:desativar|desligar|silenciar) (?:o )?microfone)$/i;
+                  const hasMicControl = (element, pattern) => visible(element) && micLabels(element).some(label => pattern.test(label));
                   const login = [...document.querySelectorAll('a,button')].some((element) => visible(element) && /\blog\s*in\b|\bsign\s*in\b/i.test(labelOf(element)));
                   const composer = [...document.querySelectorAll('textarea,[contenteditable="true"]')].some(visible);
                   const microphonePermissionRequired = [...document.querySelectorAll('p,div,span,button')].some((element) => {
@@ -1004,11 +1024,12 @@ impl BrowserSession {
                     const text = (element.textContent || '').replace(/\s+/g, ' ').trim();
                     return text.length <= 180 && /enable microphone access in settings/i.test(text);
                   });
-                  const voiceControlVisible = controls.some((element, index) => visible(element) && /voice|microphone|mic/i.test(labels[index]) && !/settings|mute|unmute/i.test(labels[index]));
+                  const voiceControlVisible = controls.some((element, index) => visible(element) && /voice|microphone|mic|voz|microfone/i.test(labels[index]) && !/settings|mute|unmute|configurações/i.test(labels[index]));
                   const activeVoiceControl = controls.some((element, index) => visible(element) && /\b(?:end|stop|leave|exit|close|quit)\b.{0,32}\b(?:voice|call|conversation)\b|\b(?:voice|call|conversation)\b.{0,32}\b(?:end|stop|leave|exit|close|quit)\b/i.test(labels[index]));
-                  const activeMicrophoneControl = controls.some((element, index) => visible(element) && /\b(?:mute|unmute|turn off|turn on)(?: the)?\s+(?:microphone|mic)\b/i.test(labels[index]));
+                  const activeMicrophoneControl = controls.some(element => visible(element) && micLabels(element).some(label => /microphone|\bmic\b|microfone/i.test(label) && (micMutedPattern.test(label) || micLivePattern.test(label))));
                   const startVoiceControl = controls.some((element, index) => visible(element) && ( /\b(?:start|open|begin|talk to|use)\b.{0,24}\bvoice\b/i.test(labels[index]) || /^(?:voice|voice mode|talk to chatgpt)$/i.test(labels[index]) ) && !/settings|customize/i.test(labels[index]));
-                  const voiceModeActive = activeVoiceControl || (activeMicrophoneControl && !startVoiceControl);
+                  const localizedEndVoice = controls.some(element => visible(element) && micLabels(element).some(label => /^(?:encerrar|sair d[ao]|finalizar|terminar|fechar) (?:o |a )?(?:modo (?:de )?voz|conversa (?:por|de) voz|conversa|chamada)$/i.test(label)));
+                  const voiceModeActive = activeVoiceControl || localizedEndVoice || (activeMicrophoneControl && !startVoiceControl);
                   const surfaces = [...document.querySelectorAll('dialog[open],[role="dialog"],[aria-modal="true"],[data-state="open"]')].filter(visible);
                   const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
                   const hasExactText = (element, value) => clean(element?.textContent).toLowerCase() === value.toLowerCase();
@@ -1094,8 +1115,8 @@ impl BrowserSession {
                   const voice = voiceInfo();
                   const intelligence = settingValue('Intelligence');
                   const language = settingValue('Language');
-                  const muted = controls.some((element, index) => visible(element) && /turn on microphone|turn on mic|unmute microphone|^unmute$/i.test(labels[index]));
-                  const live = controls.some((element, index) => visible(element) && /turn off microphone|turn off mic|mute microphone|^mute$/i.test(labels[index]));
+                  const muted = controls.some(element => hasMicControl(element, micMutedPattern));
+                  const live = controls.some(element => hasMicControl(element, micLivePattern));
                   const limitSurface = surfaces.find((element) => /daily.*limit.*reached|reached.*daily.*limit|limit with voice/i.test(element.innerText || ''));
                   const limitText = limitSurface?.innerText || '';
                   const reset = limitText.match(/reset(?:s)?\s+(?:at|on)\s+([^.!?\n]+)/i)?.[1]?.trim() || null;
@@ -1135,7 +1156,7 @@ impl BrowserSession {
 
     fn invalidate_named_input(&self) {
         if let Ok(mut gate) = self.named_input_gate.lock() {
-            gate.set(None);
+            gate.set(None, "Browser disconnected or status could not be read");
         }
     }
 
@@ -1240,17 +1261,32 @@ impl BrowserSession {
         self.status.microphone_permission_required = state.microphone_permission_required;
         self.status.voice_limit_reached = state.voice_limit_reached;
         self.status.voice_limit_reset = state.voice_limit_reset;
-        let named_url = self.status.url.clone().filter(|url| {
-            url.starts_with("https://chatgpt.com/")
-                && observed_voice_active
-                && self.status.logged_in
-                && !self.status.voice_settings_open
-                && !self.status.voice_limit_reached
-                && !self.status.microphone_permission_required
-                && self.status.chatgpt_mic_muted == Some(false)
-        });
+        let named_reason = if !self.status.url.as_deref().is_some_and(|url| url.starts_with("https://chatgpt.com/")) {
+            "Waiting for the ChatGPT page"
+        } else if !self.status.logged_in {
+            "ChatGPT sign-in not detected"
+        } else if self.status.voice_limit_reached {
+            "ChatGPT Voice limit reached"
+        } else if self.status.microphone_permission_required {
+            "ChatGPT microphone permission required"
+        } else if self.status.voice_settings_open {
+            "Close ChatGPT Voice settings"
+        } else if !observed_voice_active {
+            "ChatGPT Voice not detected; start or resume Voice for this Discord server"
+        } else if self.status.chatgpt_mic_muted == Some(true) {
+            "ChatGPT microphone muted"
+        } else if self.status.chatgpt_mic_muted.is_none() {
+            "ChatGPT microphone state unknown; show the browser and check the Voice controls"
+        } else {
+            "Ready to capture Discord speech"
+        };
+        let named_url = if named_reason == "Ready to capture Discord speech" {
+            self.status.url.clone()
+        } else {
+            None
+        };
         if let Ok(mut gate) = self.named_input_gate.lock() {
-            gate.set(named_url);
+            gate.set(named_url, named_reason);
         }
         self.status.cdp_status_failures = self.cdp_status_failures;
         self.status.cdp_restarts = self.cdp_restarts;

@@ -2,6 +2,7 @@ use crate::{
     audio::BrowserMediaTransport,
     browser, config,
     speaker::{LocalWhisper, SpeakerRelay},
+    speaker_audio::{check_windows_speech, SpeakerAudioRelay},
 };
 use serde::Serialize;
 use serenity::all::{
@@ -333,6 +334,47 @@ struct Handler {
     runtime: DiscordRuntime,
     browsers: browser::BrowserRuntime,
     guild_id: Option<GuildId>,
+}
+
+// Both labeled modes register SSRC mapping before joining, but only the audio
+// mode forwards named PCM over the original microphone transport.
+#[derive(Clone)]
+enum NamedRelay {
+    Text(SpeakerRelay),
+    Audio(SpeakerAudioRelay),
+}
+
+impl NamedRelay {
+    fn cancel(&self) {
+        match self {
+            Self::Text(relay) => relay.cancel(),
+            Self::Audio(relay) => relay.cancel(),
+        }
+    }
+
+    fn cancellation(&self) -> Arc<AtomicBool> {
+        match self {
+            Self::Text(relay) => relay.cancellation(),
+            Self::Audio(relay) => relay.cancellation(),
+        }
+    }
+
+    fn activate(&self, media: Arc<BrowserMediaTransport>) {
+        match self {
+            Self::Text(relay) => relay.activate(),
+            Self::Audio(relay) => relay.activate(media),
+        }
+    }
+}
+
+#[async_trait]
+impl songbird::EventHandler for NamedRelay {
+    async fn act(&self, context: &EventContext<'_>) -> Option<Event> {
+        match self {
+            Self::Text(relay) => songbird::EventHandler::act(relay, context).await,
+            Self::Audio(relay) => songbird::EventHandler::act(relay, context).await,
+        }
+    }
 }
 
 struct ReceiveToBrowser {
@@ -943,28 +985,39 @@ impl Handler {
             Ok(config) => config,
             Err(error) => return format!("Could not load configuration: {error}"),
         };
-        let speaker_relay = if config.discord_input_mode == "speaker-text" {
-            let whisper = match LocalWhisper::connect(config.whisper_language.clone()).await {
-                Ok(whisper) => whisper,
-                Err(error) => return error,
-            };
-            let target = match self.browsers.named_input_for_guild(&self.app, &guild_id.to_string()).await {
-                Ok(target) => target,
-                Err(error) => return error,
-            };
-            let relay = SpeakerRelay::new(self.app.clone(), guild_id, context.http.clone(), target, whisper);
+        let speaker_relay = match config.discord_input_mode.as_str() {
+            "speaker-text" => {
+                let whisper = match LocalWhisper::connect(config.whisper_language.clone()).await {
+                    Ok(whisper) => whisper,
+                    Err(error) => return error,
+                };
+                let target = match self.browsers.named_input_for_guild(&self.app, &guild_id.to_string()).await {
+                    Ok(target) => target,
+                    Err(error) => return error,
+                };
+                Some(NamedRelay::Text(SpeakerRelay::new(self.app.clone(), guild_id, context.http.clone(), target, whisper)))
+            }
+            "speaker-audio" => {
+                if let Err(error) = check_windows_speech().await {
+                    let _ = self.app.emit("runtime-log", format!("Speaker audio: {error}"));
+                    return error;
+                }
+                let target = match self.browsers.named_input_for_guild(&self.app, &guild_id.to_string()).await {
+                    Ok(target) => target,
+                    Err(error) => return error,
+                };
+                Some(NamedRelay::Audio(SpeakerAudioRelay::new(self.app.clone(), context.http.clone(), target)))
+            }
+            _ => None,
+        };
+        if let Some(relay) = &speaker_relay {
             // Register before joining so the initial SSRC/user mapping is never missed.
             let call = songbird.get_or_insert(guild_id);
-            {
-                let mut call = call.lock().await;
-                for event in [CoreEvent::SpeakingStateUpdate, CoreEvent::ClientDisconnect, CoreEvent::DriverDisconnect, CoreEvent::VoiceTick] {
-                    call.add_global_event(event.into(), relay.clone());
-                }
+            let mut call = call.lock().await;
+            for event in [CoreEvent::SpeakingStateUpdate, CoreEvent::ClientDisconnect, CoreEvent::DriverDisconnect, CoreEvent::VoiceTick] {
+                call.add_global_event(event.into(), relay.clone());
             }
-            Some(relay)
-        } else {
-            None
-        };
+        }
         if let Err(error) = songbird.join(guild_id, channel_id).await {
             if let Some(relay) = &speaker_relay {
                 relay.cancel();
@@ -1016,10 +1069,10 @@ impl Handler {
                 {
                     let mut call = call.lock().await;
                     if speaker_relay.is_none() {
-                        call.add_global_event(CoreEvent::VoiceTick.into(), ReceiveToBrowser { media });
+                        call.add_global_event(CoreEvent::VoiceTick.into(), ReceiveToBrowser { media: media.clone() });
                     }
-                    // In speaker mode the browser's virtual microphone stays silent;
-                    // only labeled text is sent, keeping the original audio output track.
+                    // The original ChatGPT-to-Discord output track is unchanged in all modes.
+                    // Speaker-audio uses the same input PCM transport; speaker-text uses text only.
                     let output_track = Track::from(RawAdapter::new(
                         reader,
                         crate::audio::PCM_SAMPLE_RATE,
@@ -1050,7 +1103,7 @@ impl Handler {
                     if let Ok(mut relays) = self.runtime.speaker_cancellations.lock() {
                         relays.insert(guild_id.get(), relay.cancellation());
                     }
-                    relay.activate();
+                    relay.activate(media);
                 }
                 if let Ok(mut guilds) = self.runtime.voice_guilds.lock() {
                     guilds.insert(guild_id.get());
@@ -1062,10 +1115,10 @@ impl Handler {
                         guild_id.get()
                     ),
                 );
-                if speaker_relay.is_some() {
-                    "Joined your voice channel in speaker names mode. Individual utterances are transcribed by local Whisper and sent to ChatGPT as username-prefixed text. Start or resume integrated Voice from the desktop panel.".to_owned()
-                } else {
-                    "Joined your voice channel and connected the continuous audio relay. The administrator can control ChatGPT from the GPTVoice desktop Status panel.".to_owned()
+                match &speaker_relay {
+                    Some(NamedRelay::Audio(_)) => "Joined your voice channel in spoken speaker-names mode. Names are generated locally by Windows speech and followed by the original Discord audio via GPTVoice's microphone relay. No Whisper is needed. Start or resume Voice from the desktop panel.".to_owned(),
+                    Some(NamedRelay::Text(_)) => "Joined your voice channel in speaker names mode. Individual utterances are transcribed by local Whisper and sent to ChatGPT as username-prefixed text. Start or resume integrated Voice from the desktop panel.".to_owned(),
+                    None => "Joined your voice channel and connected the continuous audio relay. The administrator can control ChatGPT from the GPTVoice desktop Status panel.".to_owned(),
                 }
             }
             Ok(_) => {

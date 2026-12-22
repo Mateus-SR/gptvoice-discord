@@ -44,6 +44,24 @@ jobs:
           shared-key: tests
           cache-on-failure: true
 
+      - name: Detect installed Windows desktop speech voices
+        shell: powershell
+        run: |
+          try {
+            Add-Type -AssemblyName System.Speech
+            $speech = [System.Speech.Synthesis.SpeechSynthesizer]::new()
+            try {
+              if (@($speech.GetInstalledVoices() | Where-Object { $_.Enabled }).Count -gt 0) {
+                "GPTVOICE_TEST_WINDOWS_SPEECH=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+                Write-Host "Desktop speech available: running local name synthesis smoke test."
+              } else {
+                Write-Host "No desktop speech voice installed: skipping OS synthesis smoke test."
+              }
+            } finally { $speech.Dispose() }
+          } catch {
+            Write-Host "Desktop speech unavailable on this runner: skipping OS synthesis smoke test."
+          }
+
       - name: Test Rust
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 

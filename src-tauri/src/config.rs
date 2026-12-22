@@ -170,8 +170,8 @@ fn validate_environment(environment: &Map<String, Value>) -> Result<(), String> 
     }
 
     let input_mode = string_value(environment, "DISCORD_INPUT_MODE", "mixed-audio");
-    if !matches!(input_mode.as_str(), "mixed-audio" | "speaker-text") {
-        return Err("Discord input mode must be mixed-audio or speaker-text".to_owned());
+    if !matches!(input_mode.as_str(), "mixed-audio" | "speaker-text" | "speaker-audio") {
+        return Err("Discord input mode must be mixed-audio, speaker-text, or speaker-audio".to_owned());
     }
     let language = string_value(environment, "WHISPER_LANGUAGE", "auto");
     if language != "auto" && !(language.len() == 2 && language.bytes().all(|b| b.is_ascii_lowercase())) {
@@ -464,6 +464,15 @@ mod tests {
         assert_eq!(string_value(&environment, "DISCORD_INPUT_MODE", ""), "mixed-audio");
         assert_eq!(string_value(&environment, "WHISPER_LANGUAGE", ""), "auto");
         assert!(validate_environment(&environment).is_ok());
+    }
+
+    #[test]
+    fn spoken_speaker_label_mode_is_valid() {
+        let mut environment = default_environment(Path::new(r"C:\GPTVoice"));
+        environment.insert("DISCORD_INPUT_MODE".to_owned(), Value::String("speaker-audio".to_owned()));
+        assert!(validate_environment(&environment).is_ok());
+        environment.insert("DISCORD_INPUT_MODE".to_owned(), Value::String("invalid".to_owned()));
+        assert!(validate_environment(&environment).is_err());
     }
 
     #[test]

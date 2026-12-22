@@ -3,6 +3,7 @@ mod browser;
 mod config;
 mod discord;
 mod speaker;
+mod speaker_audio;
 
 use serde::{Deserialize, Serialize};
 use std::{

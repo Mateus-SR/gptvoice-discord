@@ -94,6 +94,35 @@ GPTVoice opens a native desktop control panel with:
 Closing the GPTVoice window stops GPTVoice and its dedicated browser sessions.
 It does not close the user's normal Brave, Chrome, or Edge windows.
 
+## Speaker names (original audio + local voice label)
+
+This optional Windows mode uses the **same browser virtual microphone and
+48 kHz stereo PCM relay as Continuous voice (original)**. GPTVoice identifies
+the Discord participant from the voice protocol, synthesizes a short spoken
+username announcement with local Windows desktop text-to-speech, and streams
+the participant's **original voice** immediately after the announcement.
+No Whisper server, API key, external TTS service, or ChatGPT text composer is
+needed. ChatGPT's spoken responses still play in Discord.
+
+1. Inform all participants that their username and original voice will be
+   shared with ChatGPT, and get their consent.
+2. Select **Settings > Discord input > Input mode > Speaker names
+   (original audio + local voice label)**.
+3. Leave and rejoin Discord voice with `/leave` and `/join`. Start or resume
+   ChatGPT Voice normally, with the ChatGPT microphone live.
+4. Take turns speaking and use the Console's `Speaker audio (5s)` statistics
+   to confirm names are cached, prefixes emitted and original PCM forwarded.
+
+The mode prefers an installed Portuguese desktop speech voice (Brazilian
+Portuguese first), otherwise uses the installed default Windows voice. If
+the Windows speech engine is unavailable, the join reports an error rather
+than sending unlabelled speech. There is a short initial synthesis delay for
+each new speaker, after which the name audio is cached in memory. Simultaneous
+speakers are serialized, and bounded queues may drop very late audio rather
+than replay a backlog. Exact written labels and name pronunciation are not
+guaranteed because ChatGPT still performs the final transcription. The
+continuous mode remains available unchanged.
+
 ## Speaker names (local Whisper)
 
 The default **Continuous voice (original)** mode is unchanged. The optional
@@ -180,7 +209,10 @@ Participants who do not want to take part should leave or mute the voice
 channel, or ask the operator to stop the relay.
 
 In continuous voice mode, participating voices are mixed into one shared
-conversation. In speaker names mode, GPTVoice sends individual audio segments
+conversation. In spoken speaker-names mode, locally synthesized usernames
+and the participants' original audio are forwarded to ChatGPT using the
+original virtual microphone; the audio and name clips are buffered in memory.
+In experimental Whisper speaker-names mode, GPTVoice sends individual audio segments
 to the locally running whisper.cpp server (127.0.0.1), resolves the Discord
 username, and submits the name and transcription to ChatGPT. It does not also
 send those raw voice segments to the ChatGPT microphone. GPTVoice keeps

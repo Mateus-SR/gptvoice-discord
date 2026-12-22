@@ -23,6 +23,8 @@ pub struct ConfigSnapshot {
     pub browser_executable: String,
     pub browser_hide_when_ready: bool,
     pub audio_capture_mode: String,
+    pub discord_input_mode: String,
+    pub whisper_language: String,
     pub audio_input_volume: f64,
     pub audio_output_volume: f64,
     pub audio_earcons_enabled: bool,
@@ -40,6 +42,8 @@ pub struct ConfigPatch {
     pub browser_executable: Option<String>,
     pub browser_hide_when_ready: Option<bool>,
     pub audio_capture_mode: Option<String>,
+    pub discord_input_mode: Option<String>,
+    pub whisper_language: Option<String>,
     pub audio_input_volume: Option<f64>,
     pub audio_output_volume: Option<f64>,
     pub audio_earcons_enabled: Option<bool>,
@@ -165,6 +169,15 @@ fn validate_environment(environment: &Map<String, Value>) -> Result<(), String> 
         );
     }
 
+    let input_mode = string_value(environment, "DISCORD_INPUT_MODE", "mixed-audio");
+    if !matches!(input_mode.as_str(), "mixed-audio" | "speaker-text") {
+        return Err("Discord input mode must be mixed-audio or speaker-text".to_owned());
+    }
+    let language = string_value(environment, "WHISPER_LANGUAGE", "auto");
+    if language != "auto" && !(language.len() == 2 && language.bytes().all(|b| b.is_ascii_lowercase())) {
+        return Err("Whisper language must be auto or a two-letter lowercase language code (e.g. pt)".to_owned());
+    }
+
     ensure_range(
         "Audio input volume",
         number_value(environment, "AUDIO_INPUT_VOLUME", 1.0),
@@ -213,6 +226,8 @@ fn default_environment(data_dir: &Path) -> Map<String, Value> {
         "CHATGPT_BROWSER_HIDE_WHEN_READY".to_owned(),
         Value::String("true".to_owned()),
     );
+    environment.insert("DISCORD_INPUT_MODE".to_owned(), Value::String("mixed-audio".to_owned()));
+    environment.insert("WHISPER_LANGUAGE".to_owned(), Value::String("auto".to_owned()));
     environment.insert(
         "AUDIO_CAPTURE_MODE".to_owned(),
         Value::String("browser-media".to_owned()),
@@ -278,6 +293,8 @@ fn snapshot_from_environment(path: &Path, environment: &Map<String, Value>) -> C
         browser_executable: string_value(environment, "CHATGPT_BROWSER_EXECUTABLE", ""),
         browser_hide_when_ready: bool_value(environment, "CHATGPT_BROWSER_HIDE_WHEN_READY", true),
         audio_capture_mode: string_value(environment, "AUDIO_CAPTURE_MODE", "browser-media"),
+        discord_input_mode: string_value(environment, "DISCORD_INPUT_MODE", "mixed-audio"),
+        whisper_language: string_value(environment, "WHISPER_LANGUAGE", "auto"),
         audio_input_volume: number_value(environment, "AUDIO_INPUT_VOLUME", 1.0),
         audio_output_volume: number_value(environment, "AUDIO_OUTPUT_VOLUME", 1.0),
         audio_earcons_enabled: bool_value(environment, "AUDIO_EARCONS_ENABLED", true),
@@ -384,6 +401,12 @@ pub fn save_patch(app: &AppHandle, patch: ConfigPatch) -> Result<ConfigSnapshot,
             Value::String(value.trim().to_lowercase()),
         );
     }
+    if let Some(value) = patch.discord_input_mode {
+        environment.insert("DISCORD_INPUT_MODE".to_owned(), Value::String(value));
+    }
+    if let Some(value) = patch.whisper_language {
+        environment.insert("WHISPER_LANGUAGE".to_owned(), Value::String(value.trim().to_lowercase()));
+    }
     if let Some(value) = patch.audio_input_volume {
         environment.insert(
             "AUDIO_INPUT_VOLUME".to_owned(),
@@ -438,6 +461,8 @@ mod tests {
             "browser-media"
         );
         assert_eq!(number_value(&environment, "AUDIO_OUTPUT_VOLUME", 0.0), 1.0);
+        assert_eq!(string_value(&environment, "DISCORD_INPUT_MODE", ""), "mixed-audio");
+        assert_eq!(string_value(&environment, "WHISPER_LANGUAGE", ""), "auto");
         assert!(validate_environment(&environment).is_ok());
     }
 

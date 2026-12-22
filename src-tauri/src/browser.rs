@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -652,6 +652,79 @@ const VOICE_SETTINGS_VISIBLE_SCRIPT: &str = r#"(() => {
   return false;
 })()"#;
 
+#[derive(Default)]
+struct NamedInputGate {
+    generation: u64,
+    url: Option<String>,
+}
+
+impl NamedInputGate {
+    fn set(&mut self, url: Option<String>) {
+        if self.url != url {
+            self.generation = self.generation.wrapping_add(1);
+            self.url = url;
+        }
+    }
+}
+
+// Shared with the Discord receive handler, which must never block on CDP.
+#[derive(Clone)]
+pub struct NamedInput {
+    session: Arc<AsyncMutex<BrowserSession>>,
+    gate: Arc<Mutex<NamedInputGate>>,
+}
+
+impl NamedInput {
+    pub fn generation(&self) -> Option<u64> {
+        self.gate.lock().ok().and_then(|gate| gate.url.as_ref().map(|_| gate.generation))
+    }
+
+    pub async fn submit(&self, generation: u64, text: &str, cancelled: &AtomicBool) -> Result<(), String> {
+        if cancelled.load(Ordering::Acquire) || self.generation() != Some(generation) {
+            return Ok(());
+        }
+        let mut session = self.session.lock().await;
+        session.refresh_status().await?;
+        if cancelled.load(Ordering::Acquire) || self.generation() != Some(generation) {
+            return Ok(());
+        }
+        let url = session.status.url.clone().ok_or("ChatGPT URL is unavailable.")?;
+        let cdp = session.cdp.clone().ok_or("ChatGPT browser is not connected.")?;
+        let script = include_str!("../../src/browser/speaker-composer.js");
+        let evaluate = |action: &str| {
+            format!("{script}({},{},{})", json!(action), json!(url), json!(text))
+        };
+        let result = cdp.evaluate(&evaluate("prepare")).await?;
+        if result.as_str() != Some("ready") {
+            return Err("Speaker message skipped: show the browser, keep integrated Voice active and leave the message box empty.".to_owned());
+        }
+        if cancelled.load(Ordering::Acquire) || self.generation() != Some(generation) {
+            return Ok(());
+        }
+        cdp.call("Input.insertText", json!({"text": text})).await?;
+        // A rendered send button may appear shortly after React processes the input.
+        for _ in 0..12 {
+            if cancelled.load(Ordering::Acquire) || self.generation() != Some(generation) {
+                return Err("Speaker message not sent; check the browser for an unsent draft.".to_owned());
+            }
+            let result = cdp.evaluate(&evaluate("send")).await?;
+            match result.as_str() {
+                Some("clicked") => {
+                    // Never retry a click: it could submit a duplicate message.
+                    sleep(Duration::from_millis(300)).await;
+                    if cdp.evaluate(&evaluate("check")).await?.as_str() == Some("still-draft") {
+                        return Err("Speaker message may not have been submitted; check the browser draft.".to_owned());
+                    }
+                    return Ok(());
+                }
+                Some("send-unavailable") => sleep(Duration::from_millis(150)).await,
+                _ => break,
+            }
+        }
+        Err("Speaker message not sent; check the integrated Voice composer for an unsent draft.".to_owned())
+    }
+}
+
 struct BrowserSession {
     guild_id: String,
     url: String,
@@ -665,6 +738,7 @@ struct BrowserSession {
     cdp: Option<CdpClient>,
     page_target_id: Option<String>,
     media: Option<Arc<BrowserMediaTransport>>,
+    named_input_gate: Arc<Mutex<NamedInputGate>>,
     options_fetched_at: Option<Instant>,
     recent_threads_fetched_at: Option<Instant>,
     last_status_refresh_at: Option<Instant>,
@@ -695,6 +769,7 @@ impl BrowserSession {
             cdp: None,
             page_target_id: None,
             media: None,
+            named_input_gate: Arc::new(Mutex::new(NamedInputGate::default())),
             options_fetched_at: None,
             recent_threads_fetched_at: None,
             last_status_refresh_at: None,
@@ -885,6 +960,7 @@ impl BrowserSession {
     }
 
     async fn navigate(&mut self, target_url: &str) -> Result<(), String> {
+        self.invalidate_named_input();
         let cdp = self
             .cdp
             .as_ref()
@@ -1057,8 +1133,20 @@ impl BrowserSession {
             .map_err(|error| format!("Could not read ChatGPT media bridge state: {error}"))
     }
 
+    fn invalidate_named_input(&self) {
+        if let Ok(mut gate) = self.named_input_gate.lock() {
+            gate.set(None);
+        }
+    }
+
     async fn refresh_status(&mut self) -> Result<(), String> {
-        let state = self.evaluate_state().await?;
+        let state = match self.evaluate_state().await {
+            Ok(state) => state,
+            Err(error) => {
+                self.invalidate_named_input();
+                return Err(error);
+            }
+        };
         let (media_connected, transport_output_track_count) = self
             .media
             .as_ref()
@@ -1152,6 +1240,18 @@ impl BrowserSession {
         self.status.microphone_permission_required = state.microphone_permission_required;
         self.status.voice_limit_reached = state.voice_limit_reached;
         self.status.voice_limit_reset = state.voice_limit_reset;
+        let named_url = self.status.url.clone().filter(|url| {
+            url.starts_with("https://chatgpt.com/")
+                && observed_voice_active
+                && self.status.logged_in
+                && !self.status.voice_settings_open
+                && !self.status.voice_limit_reached
+                && !self.status.microphone_permission_required
+                && self.status.chatgpt_mic_muted == Some(false)
+        });
+        if let Ok(mut gate) = self.named_input_gate.lock() {
+            gate.set(named_url);
+        }
         self.status.cdp_status_failures = self.cdp_status_failures;
         self.status.cdp_restarts = self.cdp_restarts;
         self.status.browser_process_id = self.browser_process_id;
@@ -1812,6 +1912,7 @@ impl BrowserSession {
     }
 
     async fn set_chatgpt_mic_muted(&mut self, muted: bool) -> Result<BrowserStatus, String> {
+        self.invalidate_named_input();
         if !self.status.voice_mode_active {
             self.refresh_status().await?;
         }
@@ -2348,6 +2449,7 @@ impl BrowserSession {
     }
 
     fn stop(&mut self) {
+        self.invalidate_named_input();
         if let Some(media) = self.media.take() {
             media.stop();
         }
@@ -2564,6 +2666,17 @@ impl BrowserRuntime {
                 media.set_output_gain(output_gain);
             }
         }
+    }
+
+    pub async fn named_input_for_guild(
+        &self,
+        app: &AppHandle,
+        guild_id: &str,
+    ) -> Result<NamedInput, String> {
+        let config = config::load_snapshot(app)?;
+        let session = self.session(guild_id, &config)?;
+        let gate = session.lock().await.named_input_gate.clone();
+        Ok(NamedInput { session, gate })
     }
 
     pub async fn media_for_guild(

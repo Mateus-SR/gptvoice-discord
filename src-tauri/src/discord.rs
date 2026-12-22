@@ -1,4 +1,8 @@
-use crate::{audio::BrowserMediaTransport, browser, config};
+use crate::{
+    audio::BrowserMediaTransport,
+    browser, config,
+    speaker::{LocalWhisper, SpeakerRelay},
+};
 use serde::Serialize;
 use serenity::all::{
     async_trait, ButtonStyle, Command, ComponentInteraction, Context, CreateActionRow,
@@ -17,7 +21,10 @@ use songbird::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, State};
@@ -52,6 +59,7 @@ pub struct DiscordRuntime {
     shard_manager: Arc<Mutex<Option<Arc<ShardManager>>>>,
     status: Arc<Mutex<DiscordStatus>>,
     voice_guilds: Arc<Mutex<HashSet<u64>>>,
+    speaker_cancellations: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     member_panels: Arc<Mutex<HashMap<u64, (serenity::all::ChannelId, MessageId)>>>,
     member_panel_monitor: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     http: Arc<Mutex<Option<Arc<Http>>>>,
@@ -283,6 +291,11 @@ impl DiscordRuntime {
     }
 
     pub fn stop_all(&self, app: &AppHandle) {
+        if let Ok(mut relays) = self.speaker_cancellations.lock() {
+            for (_, cancel) in relays.drain() {
+                cancel.store(true, Ordering::Release);
+            }
+        }
         if let Ok(mut monitor) = self.member_panel_monitor.lock() {
             if let Some(monitor) = monitor.take() {
                 monitor.abort();
@@ -926,7 +939,37 @@ impl Handler {
         let Some(songbird) = songbird::get(context).await else {
             return "The Discord voice driver is not available yet.".to_owned();
         };
+        let config = match config::load_snapshot(&self.app) {
+            Ok(config) => config,
+            Err(error) => return format!("Could not load configuration: {error}"),
+        };
+        let speaker_relay = if config.discord_input_mode == "speaker-text" {
+            let whisper = match LocalWhisper::connect(config.whisper_language.clone()).await {
+                Ok(whisper) => whisper,
+                Err(error) => return error,
+            };
+            let target = match self.browsers.named_input_for_guild(&self.app, &guild_id.to_string()).await {
+                Ok(target) => target,
+                Err(error) => return error,
+            };
+            let relay = SpeakerRelay::new(self.app.clone(), guild_id, context.http.clone(), target, whisper);
+            // Register before joining so the initial SSRC/user mapping is never missed.
+            let call = songbird.get_or_insert(guild_id);
+            {
+                let mut call = call.lock().await;
+                for event in [CoreEvent::SpeakingStateUpdate, CoreEvent::ClientDisconnect, CoreEvent::DriverDisconnect, CoreEvent::VoiceTick] {
+                    call.add_global_event(event.into(), relay.clone());
+                }
+            }
+            Some(relay)
+        } else {
+            None
+        };
         if let Err(error) = songbird.join(guild_id, channel_id).await {
+            if let Some(relay) = &speaker_relay {
+                relay.cancel();
+            }
+            let _ = songbird.remove(guild_id).await;
             return format!("I could not join that voice channel: {error}");
         }
         match self
@@ -942,7 +985,10 @@ impl Handler {
                 {
                     Ok(media) => media,
                     Err(error) => {
-                        let _ = songbird.leave(guild_id).await;
+                        if let Some(relay) = &speaker_relay {
+                            relay.cancel();
+                        }
+                        let _ = songbird.remove(guild_id).await;
                         return format!("I could not start the browser audio transport: {error}");
                     }
                 };
@@ -953,17 +999,27 @@ impl Handler {
                 {
                     Ok(reader) => reader,
                     Err(error) => {
-                        let _ = songbird.leave(guild_id).await;
+                        if let Some(relay) = &speaker_relay {
+                            relay.cancel();
+                        }
+                        let _ = songbird.remove(guild_id).await;
                         return format!("I could not attach ChatGPT audio to Discord: {error}");
                     }
                 };
                 let Some(call) = songbird.get(guild_id) else {
-                    let _ = songbird.leave(guild_id).await;
+                    if let Some(relay) = &speaker_relay {
+                        relay.cancel();
+                    }
+                    let _ = songbird.remove(guild_id).await;
                     return "Discord did not keep the voice connection open.".to_owned();
                 };
                 {
                     let mut call = call.lock().await;
-                    call.add_global_event(CoreEvent::VoiceTick.into(), ReceiveToBrowser { media });
+                    if speaker_relay.is_none() {
+                        call.add_global_event(CoreEvent::VoiceTick.into(), ReceiveToBrowser { media });
+                    }
+                    // In speaker mode the browser's virtual microphone stays silent;
+                    // only labeled text is sent, keeping the original audio output track.
                     let output_track = Track::from(RawAdapter::new(
                         reader,
                         crate::audio::PCM_SAMPLE_RATE,
@@ -990,6 +1046,12 @@ impl Handler {
                         }
                     }
                 }
+                if let Some(relay) = &speaker_relay {
+                    if let Ok(mut relays) = self.runtime.speaker_cancellations.lock() {
+                        relays.insert(guild_id.get(), relay.cancellation());
+                    }
+                    relay.activate();
+                }
                 if let Ok(mut guilds) = self.runtime.voice_guilds.lock() {
                     guilds.insert(guild_id.get());
                 }
@@ -1000,10 +1062,17 @@ impl Handler {
                         guild_id.get()
                     ),
                 );
-                "Joined your voice channel and connected the continuous audio relay. The administrator can control ChatGPT from the GPTVoice desktop Status panel.".to_owned()
+                if speaker_relay.is_some() {
+                    "Joined your voice channel in speaker names mode. Individual utterances are transcribed by local Whisper and sent to ChatGPT as username-prefixed text. Start or resume integrated Voice from the desktop panel.".to_owned()
+                } else {
+                    "Joined your voice channel and connected the continuous audio relay. The administrator can control ChatGPT from the GPTVoice desktop Status panel.".to_owned()
+                }
             }
             Ok(_) => {
-                let _ = songbird.leave(guild_id).await;
+                if let Some(relay) = &speaker_relay {
+                    relay.cancel();
+                }
+                let _ = songbird.remove(guild_id).await;
                 let _ = self
                     .browsers
                     .stop_guild(&self.app, &guild_id.to_string())
@@ -1011,7 +1080,10 @@ impl Handler {
                 "The dedicated ChatGPT profile needs sign-in. Complete the browser setup, then press /join again.".to_owned()
             }
             Err(error) => {
-                let _ = songbird.leave(guild_id).await;
+                if let Some(relay) = &speaker_relay {
+                    relay.cancel();
+                }
+                let _ = songbird.remove(guild_id).await;
                 format!("I could not start the dedicated ChatGPT browser: {error}")
             }
         }
@@ -1021,8 +1093,14 @@ impl Handler {
         let Some(guild_id) = guild_id else {
             return "Use this control inside a Discord server.".to_owned();
         };
+        if let Ok(mut relays) = self.runtime.speaker_cancellations.lock() {
+            if let Some(cancel) = relays.remove(&guild_id.get()) {
+                cancel.store(true, Ordering::Release);
+            }
+        }
         if let Some(songbird) = songbird::get(context).await {
-            let _ = songbird.leave(guild_id).await;
+            // Remove the call so old receive handlers cannot survive a mode change.
+            let _ = songbird.remove(guild_id).await;
         }
         if let Ok(mut guilds) = self.runtime.voice_guilds.lock() {
             guilds.remove(&guild_id.get());

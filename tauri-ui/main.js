@@ -96,6 +96,8 @@ function populateConfig(config) {
   $("setting-earcons").checked = config.audioEarconsEnabled !== false;
   $("setting-earcon-volume").value = config.audioEarconVolume ?? 0.18;
   $("setting-audio-mode").value = config.audioCaptureMode || "browser-media";
+  $("setting-discord-input-mode").value = config.discordInputMode || "mixed-audio";
+  $("setting-whisper-language").value = config.whisperLanguage || "auto";
   $("setting-browser-hidden").checked = config.browserHideWhenReady !== false;
   text("config-path", config.configPath);
   $("config-preview").textContent = JSON.stringify({
@@ -105,6 +107,8 @@ function populateConfig(config) {
     browserProfile: config.browserProfile,
     browserExecutable: config.browserExecutable || "automatic",
     audioCaptureMode: config.audioCaptureMode,
+    discordInputMode: config.discordInputMode,
+    whisperLanguage: config.whisperLanguage,
     audioInputVolume: config.audioInputVolume,
     audioOutputVolume: config.audioOutputVolume
   }, null, 2);
@@ -436,6 +440,8 @@ async function saveConfig({ quiet = false } = {}) {
     browserExecutable: $("config-browser-executable").value.trim(),
     browserHideWhenReady: $("setting-browser-hidden").checked,
     audioCaptureMode: $("setting-audio-mode").value,
+    discordInputMode: $("setting-discord-input-mode").value,
+    whisperLanguage: $("setting-whisper-language").value.trim() || "auto",
     audioInputVolume: Number($("setting-input-volume").value),
     audioOutputVolume: Number($("setting-output-volume").value),
     audioEarconsEnabled: $("setting-earcons").checked,
@@ -493,7 +499,9 @@ function wireEvents() {
     "setting-earcons",
     "setting-earcon-volume",
     "setting-browser-hidden",
-    "setting-audio-mode"
+    "setting-audio-mode",
+    "setting-discord-input-mode",
+    "setting-whisper-language"
   ].forEach((id) => $(id).addEventListener("change", scheduleSettingsSave));
   $("setting-theme").addEventListener("change", applyTheme);
   $("setting-font-size").addEventListener("input", applyTheme);

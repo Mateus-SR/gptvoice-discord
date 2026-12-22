@@ -94,6 +94,57 @@ GPTVoice opens a native desktop control panel with:
 Closing the GPTVoice window stops GPTVoice and its dedicated browser sessions.
 It does not close the user's normal Brave, Chrome, or Edge windows.
 
+## Speaker names (local Whisper)
+
+The default **Continuous voice (original)** mode is unchanged. The optional
+**Speaker names (local Whisper)** mode keeps Discord speakers separate using
+their Discord user IDs, transcribes their individual speech locally, and sends
+messages such as `hiroshi: Olá!` through the integrated ChatGPT Voice composer.
+It uses the unique Discord username for the label, so matching display names
+do not cause confusion. ChatGPT's spoken replies still play in Discord.
+
+### Windows setup (no API key)
+
+1. Download a Windows binary (CPU or a compatible GPU version) from
+   [whisper.cpp Releases](https://github.com/ggml-org/whisper.cpp/releases).
+   Extract it, keeping its DLLs together with `whisper-server.exe`.
+2. Download the multilingual
+   [ggml-base.bin model](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin)
+   into that directory. Use `ggml-small.bin` instead for a more capable but
+   slower model. Do not use an English-only `.en` model for Portuguese.
+3. Open PowerShell in the directory containing the executable and run:
+
+   ```powershell
+   .\whisper-server.exe -m .\ggml-base.bin --host 127.0.0.1 --port 8178
+   ```
+
+   Keep the terminal open while using GPTVoice. Do not expose the server to
+   other computers or run it as administrator. It listens only on localhost.
+4. In GPTVoice, choose **Settings > Discord input > Input mode > Speaker names
+   (local Whisper)**. Set **Whisper language** to `pt` for Portuguese or `auto`
+   for automatic language detection. Changes apply on the next voice join.
+5. Inform everyone in the channel that their Discord username and
+   transcribed speech will be sent to ChatGPT; obtain their permission.
+   Run `/leave` if already connected, then `/join`.
+6. Start or resume integrated Voice from the desktop Status panel. Keep the
+   ChatGPT microphone unmuted and the normal message composer empty. If the
+   browser reports a missing composer, show the browser and check that Voice
+   is active in the integrated chat interface.
+
+Whisper is local and does not require a paid API. ChatGPT account limits still
+apply. The installer does not bundle the Whisper model or executable.
+
+Speech is buffered until roughly 700 ms of silence, or a maximum of 12 seconds,
+then transcribed. Simultaneous speakers have independent buffers. The queue
+is bounded and processes finished utterances in order; slow hardware may
+increase latency or cause utterances to be skipped. Very quiet, very short
+speech or audio without a verified Discord user mapping can be missed.
+This mode sends text, so tone and other vocal cues are lost. It depends on
+ChatGPT's web composer and may need updating if the website changes. If a
+manual draft is present or the send control cannot be found, the relay does
+not overwrite it or retry a potentially successful submission. Check the
+browser and runtime logs if speech is missing.
+
 ## Discord member panel
 
 After a successful `/join`, GPTVoice posts one shared panel in the server. The
@@ -113,9 +164,10 @@ Voice settings, browser visibility, and configuration.
 
 GPTVoice is a local, user-operated relay. It does not send voice data to a
 GPTVoice server or store a central copy. When a guild session is active,
-Discord voice audio is received by the local app, mixed into one ChatGPT
-microphone stream, and sent through the signed-in ChatGPT web session to
-ChatGPT/OpenAI.
+Discord voice audio is received by the local app. In the default mode it is
+mixed into one ChatGPT microphone stream and sent to ChatGPT/OpenAI through
+the signed-in ChatGPT web session. Speaker names mode uses local transcription
+as described above.
 
 GPTVoice does not currently include an in-app consent-management system. The
 person operating GPTVoice must inform everyone in the voice channel, before
@@ -127,10 +179,14 @@ Do not use GPTVoice to relay audio from people who have not been informed.
 Participants who do not want to take part should leave or mute the voice
 channel, or ask the operator to stop the relay.
 
-GPTVoice does not identify speakers to ChatGPT. Participating voices are mixed
-into one shared conversation. The app may use temporary in-memory audio
-buffers for real-time processing, but it does not intentionally save voice
-recordings.
+In continuous voice mode, participating voices are mixed into one shared
+conversation. In speaker names mode, GPTVoice sends individual audio segments
+to the locally running whisper.cpp server (127.0.0.1), resolves the Discord
+username, and submits the name and transcription to ChatGPT. It does not also
+send those raw voice segments to the ChatGPT microphone. GPTVoice keeps
+temporary audio buffers and WAV data in memory and does not intentionally
+save voice recordings. The local Whisper server may print transcription text
+in its own terminal, depending on its settings.
 
 OpenAI's processing is governed by the signed-in ChatGPT account and OpenAI's
 policies. GPTVoice cannot control OpenAI's retention, training, or regional
@@ -182,6 +238,16 @@ src-tauri/icons/      Windows application icons
 ```
 
 The release installer is produced in `src-tauri/target/release/bundle/nsis/`.
+
+### GitHub Actions builds
+
+The **Windows build** workflow runs on pushes to `main` and `feature/**`,
+pull requests to `main`, and manual runs. Open the repository's **Actions**
+tab, choose **Windows build**, then **Run workflow** (select the desired
+branch). Once the workflow passes, open the completed run and download the
+**GPTVoice-Windows-x64** artifact, extract it, and install the NSIS setup
+executable. The artifact expires after 14 days. No Discord token or ChatGPT
+credentials are required by the build.
 
 ## License
 
